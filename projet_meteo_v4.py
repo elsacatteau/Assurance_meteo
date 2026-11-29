@@ -1,4 +1,5 @@
 import datetime
+import zlib
 import numpy as np
 import pandas as pd
 import requests
@@ -218,67 +219,179 @@ def table_annuelle(df, ca, cf, pivot):
     return t
 
 
-def generer_devis_pdf(client, entreprise, ville, date_souscr, ca, cf, pivot, charg, prime):
-    """Devis en PDF : bandeau de titre, tableau des paramètres, encadré du tarif."""
+def convergence(t):
+    """Prime pure estimée avec les n premières années + intervalle de confiance à 95 % (± 1,96 erreur-type)."""
+    S = t["S"]
+    n = np.arange(1, len(S) + 1)
+    moy = S.expanding().mean()
+    se = S.expanding().std() / np.sqrt(n)
+    out = pd.DataFrame({"n": n, "Prime pure": moy.values, "bas": (moy - 1.96 * se).values, "haut": (moy + 1.96 * se).values})
+    return out.iloc[MIN_HISTORIQUE - 1:]
+
+
+def backtest_fenetres(t, fenetres):
+    """Compare plusieurs longueurs d'historique sur les mêmes années de test : prime estimée vs sinistre réel."""
+    S = t["S"]
+    test = [a for a in t.index if a >= t.index.min() + max(fenetres)]
+    if len(test) < 3:
+        return None, test
+    reel = S.loc[test].to_numpy()
+    lignes = []
+    for nom, f in [(f"{n} ans", n) for n in fenetres] + [("Toutes les années précédentes (méthode retenue)", None)]:
+        P = np.array([S.loc[a - f:a - 1].mean() if f else S.loc[:a - 1].mean() for a in test])
+        lignes.append({"Historique": nom, "Erreur absolue moyenne (€)": np.abs(P - reel).mean(),
+                       "Biais moyen (€)": (P - reel).mean(), "Sinistres / primes": reel.sum() / P.sum()})
+    return pd.DataFrame(lignes).set_index("Historique"), test
+
+
+def tendance(S):
+    """Pente (€ par an) de la droite de régression des sinistres annuels, et sa statistique t."""
+    x = S.index.to_numpy(dtype=float)
+    y = S.to_numpy()
+    pente, origine = np.polyfit(x, y, 1)
+    res = y - (pente * x + origine)
+    se = np.sqrt((res ** 2).sum() / (len(x) - 2) / ((x - x.mean()) ** 2).sum())
+    return pente, pente / se
+
+
+def l1(txt):
+    """La police de base du PDF ne gère que le latin-1 : on remplace les caractères non supportés."""
+    return str(txt).encode("latin-1", "replace").decode("latin-1")
+
+
+def generer_devis_pdf(client, entreprise, ville, date_souscr, ca, cf, pivot, charg, prime_pure, prime, seuil, n_annees):
+    """Devis en PDF : bandeau de titre, client, garantie en clair, paramètres, tarif détaillé, conditions, signatures."""
     fin = date_souscr + datetime.timedelta(days=364)
+    aujourdhui = datetime.date.today()
+    numero = f"MET-{aujourdhui:%Y%m%d}-{zlib.crc32((client + ville).encode()) % 10000:04d}"  # numéro de devis
     pdf_eur = lambda x: eur(x, 2).replace("€", "EUR")  # la police de base du PDF n'affiche pas toujours le symbole €
 
     pdf = FPDF()
+    pdf.set_auto_page_break(False)
     pdf.add_page()
+
+    def titre(texte):  # titre de section avec un filet fin dessous
+        pdf.ln(4)
+        pdf.set_font("Helvetica", "B", 12)
+        pdf.set_text_color(27, 31, 75)
+        pdf.cell(0, 8, l1(texte), new_x="LMARGIN", new_y="NEXT")
+        pdf.set_draw_color(217, 222, 240)
+        pdf.line(pdf.l_margin, pdf.get_y(), 210 - pdf.r_margin, pdf.get_y())
+        pdf.ln(2)
+        pdf.set_text_color(40, 40, 40)
+
+    def tableau(lignes):  # lignes alternées gris clair / blanc
+        pdf.set_font("Helvetica", "", 11)
+        for k, (label, val) in enumerate(lignes):
+            if k % 2 == 0:
+                pdf.set_fill_color(244, 246, 252)
+            else:
+                pdf.set_fill_color(255, 255, 255)
+            pdf.cell(105, 8, l1(" " + label), fill=True)
+            pdf.cell(0, 8, l1(val), fill=True, align="R", new_x="LMARGIN", new_y="NEXT")
 
     # bandeau de titre
     pdf.set_fill_color(27, 31, 75)
-    pdf.rect(0, 0, 210, 32, "F")
-    pdf.set_y(11)
+    pdf.rect(0, 0, 210, 34, "F")
+    pdf.set_xy(10, 9)
     pdf.set_text_color(255, 255, 255)
     pdf.set_font("Helvetica", "B", 20)
-    pdf.cell(0, 10, "DEVIS - ASSURANCE METEO", align="C", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 9, "DEVIS - ASSURANCE METEO", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_x(10)
+    pdf.set_font("Helvetica", "", 10)
+    pdf.cell(0, 6, l1(f"Devis n° {numero}  |  édité le {aujourdhui:%d/%m/%Y}"))
+    pdf.set_y(38)
 
-    # informations client
-    pdf.set_y(42)
-    pdf.set_text_color(40, 40, 40)
-    pdf.set_font("Helvetica", "", 11)
-    for label, val in [("Date d'édition", f"{datetime.date.today():%d/%m/%Y}"),("Client", client),
-        ("Nom du restaurant", entreprise),("Localisation", ville)]:
-        pdf.set_font("Helvetica", "B", 11)
-        pdf.cell(40, 7, label)
-        pdf.set_font("Helvetica", "", 11)
-        pdf.cell(0, 7, val, new_x="LMARGIN", new_y="NEXT")
+    titre("Le client")
+    tableau([("Client", client), ("Nom du restaurant", entreprise), ("Localisation", ville)])
 
-    # tableau des paramètres (lignes alternées gris clair / blanc)
-    pdf.ln(8)
-    pdf.set_font("Helvetica", "B", 12)
-    pdf.set_text_color(27, 31, 75)
-    pdf.cell(0, 8, "Paramètres de souscription", new_x="LMARGIN", new_y="NEXT")
-    pdf.set_text_color(40, 40, 40)
-    lignes = [
-        ("Chiffre d'affaires max journalier (CA)", pdf_eur(ca)),
-        ("Coûts fixes journaliers (Cf)", pdf_eur(cf)),
-        ("Seuil de pluie pivot", f"{pivot} mm/jour"),
-        ("Chargement de sécurité", f"{charg} %"),
+    titre("Votre garantie")
+    pdf.set_font("Helvetica", "", 10)
+    pdf.multi_cell(0, 5, l1(
+        f"Chaque jour où la pluie dépasse {seuil:.2f} mm, votre commerce perd de l'argent. "
+        "L'assurance vous verse alors la différence : votre résultat du jour est ramené à 0 EUR au lieu d'être négatif. "
+        "Les jours sans perte, aucune indemnité n'est versée."), new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(2)
+    tableau([
         ("Garantie", "Résultat journalier positif ou nul"),
         ("Période couverte", f"du {date_souscr:%d/%m/%Y} au {fin:%d/%m/%Y}"),
-    ]
-    pdf.set_font("Helvetica", "", 11)
-    for i, (label, val) in enumerate(lignes):
-        if i % 2 == 0:
-            pdf.set_fill_color(244, 246, 252)
-        else:
-            pdf.set_fill_color(255, 255, 255)
-        pdf.cell(110, 8, " " + label, fill=True)
-        pdf.cell(0, 8, val, fill=True, new_x="LMARGIN", new_y="NEXT")
+        ("Chiffre d'affaires max journalier (CA)", pdf_eur(ca)),
+        ("Coûts fixes journaliers (Cf)", pdf_eur(cf)),
+        ("Seuil de pluie pivot", f"{pivot:g} mm/jour"),
+        ("Seuil critique (perte au-delà)", f"{seuil:.2f} mm/jour"),
+    ])
 
-    pdf.ln(10)
+    titre("Votre tarif")
+    tableau([
+        ("Prime pure (sinistre annuel moyen)", pdf_eur(prime_pure)),
+        (f"Chargement de sécurité ({charg} %)", pdf_eur(prime - prime_pure)),
+    ])
+    pdf.ln(3)
     pdf.set_fill_color(196, 30, 120)
     pdf.set_text_color(255, 255, 255)
     pdf.set_font("Helvetica", "B", 14)
-    pdf.cell(110, 14, "  Tarif annuel TTC", fill=True)
-    pdf.cell(0, 14, pdf_eur(prime), fill=True, align="R", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(105, 14, "  Prime annuelle à payer", fill=True)
+    pdf.cell(0, 14, pdf_eur(prime) + "  ", fill=True, align="R", new_x="LMARGIN", new_y="NEXT")
+
+    titre("Conditions")
+    pdf.set_font("Helvetica", "", 9)
+    pdf.set_text_color(90, 90, 90)
+    pdf.multi_cell(0, 4.5, l1(
+        f"- Prime payable en une fois à la date de souscription ({date_souscr:%d/%m/%Y}).\n"
+        f"- Tarif estimé à partir de {n_annees} années de relevés de pluie à {ville} (Open-Meteo).\n"
+        "- Devis valable 30 jours à compter de sa date d'édition."), new_x="LMARGIN", new_y="NEXT")
+
+    # cases de signature
+    y = max(pdf.get_y() + 8, 232)
+    pdf.set_draw_color(27, 31, 75)
+    pdf.set_text_color(27, 31, 75)
+    for x, nom, consigne in [(10, "Le client", 'Date, mention "Bon pour accord" et signature'),
+                             (110, "L'assureur", "Date, cachet et signature")]:
+        pdf.rect(x, y, 90, 42)
+        pdf.set_xy(x + 3, y + 2)
+        pdf.set_font("Helvetica", "B", 10)
+        pdf.cell(84, 5, l1(nom))
+        pdf.set_xy(x + 3, y + 8)
+        pdf.set_font("Helvetica", "", 8)
+        pdf.set_text_color(90, 90, 90)
+        pdf.cell(84, 4, l1(consigne))
+        pdf.set_text_color(27, 31, 75)
 
     return bytes(pdf.output())
 
 
+GUIDE = """
+**À quoi ça sert ?** Si votre commerce vend moins quand il pleut, cette assurance vous garantit un **résultat journalier jamais négatif** pendant 365 jours, en échange d'une **prime annuelle** payée à la souscription.
+
+**Comment fonctionne la garantie ?**
+- Plus il pleut, moins vous vendez : le chiffre d'affaires du jour est proportionnel à `(pluie pivot − pluie du jour) / pluie pivot`.
+- À partir du **seuil critique** de pluie, vos ventes ne couvrent plus vos coûts fixes : la journée est à perte.
+- Ces jours-là, l'assurance vous verse exactement la perte, donc votre résultat du jour est ramené à 0 €.
+- Les jours sans perte, rien n'est versé.
+
+**Comment l'utiliser ?**
+1. Renseignez votre **nom**, le **nom de votre restaurant**, sa **ville** et la **date de souscription**.
+2. Indiquez votre **CA maximum d'une journée** (journée sans pluie) et vos **coûts fixes journaliers** (électricité, abonnements...). Le CA max doit être supérieur aux coûts fixes.
+3. Choisissez la **pluie pivot** : la quantité de pluie (mm/jour) à partir de laquelle vous ne vendez plus rien.
+4. Cliquez sur **Calculer**, puis téléchargez votre **devis en PDF** dans l'onglet « Tarification et devis ».
+5. Pour souscrire, **imprimez le devis, datez-le et signez-le** dans la case « Le client ».
+
+**Exemple :** CA max 1 000 €, coûts fixes 300 €, pluie pivot 10 mm. Le seuil critique est 10 × (1 − 300/1 000) = **7 mm** : au-delà de 7 mm de pluie, vos ventes (moins de 300 €) ne couvrent plus vos coûts fixes et l'assurance complète.
+
+**Comment lire les résultats ?**
+- **Tarification et devis** : la prime annuelle à payer et le devis téléchargeable.
+- **Analyse rétrospective par année** : ce qui se serait passé si vous vous étiez assuré une année passée (prime calculée avec les seules années précédentes).
+- **Vue d'ensemble historique** : la même comparaison sur toutes les années.
+- **Choix de l'historique** : pourquoi la prime est calculée sur toutes les années de pluie disponibles.
+
+**À savoir :** la prime est une **estimation fondée sur le passé** ; la météo future peut s'en écarter. Les données de pluie proviennent d'Open-Meteo (modèles météo, pas un pluviomètre placé devant votre commerce). Plus la pluie pivot est basse, plus vous êtes protégé et plus la prime est élevée.
+"""
+
+
 # SAISIE
+with st.expander("Guide client : comment ça marche ?"):
+    st.markdown(GUIDE)
+
 with st.container(border=True):
     st.subheader("Paramètres du client")
     c1, c2 = st.columns(2)
@@ -325,10 +438,11 @@ retro["gain"] = retro["S"] - retro["P"]  # gain de l'assurance (= R_net - R_nass
 
 st.markdown("")
 
-tab1, tab2, tab3 = st.tabs([
+tab1, tab2, tab3, tab4 = st.tabs([
     "Tarification et devis",
     "Analyse rétrospective par année",
     "Vue d'ensemble historique",
+    "Choix de l'historique",
 ])
 
 # TARIF + DEVIS
@@ -336,7 +450,7 @@ with tab1:
     m1, m2, m3 = st.columns(3)
     m1.metric("Seuil critique de pluie (pl*)", f"{seuil:.2f} mm/jour")
     m2.metric("Prime pure espérée E[S]", eur(prime_pure, 2))
-    m3.metric("Tarif Annuel TTC", eur(prime, 2))
+    m3.metric("Prime annuelle", eur(prime, 2))
     st.caption(f"Estimation sur {len(t)} années ({t.index.min()}–{t.index.max()}) à {ville}.")
 
     fin_devis = date_souscr + datetime.timedelta(days=364)
@@ -347,7 +461,8 @@ with tab1:
         st.write(f"**Garantie :** résultat journalier positif ou nul (seuil critique de pluie : {seuil:.2f} mm/jour).")
 
         pdf_devis = generer_devis_pdf(
-            client_nom, entreprise, ville, date_souscr, ca_max, cf, pivot, chargement, round(prime, 2)
+            client_nom, entreprise, ville, date_souscr, ca_max, cf, pivot, chargement,
+            round(prime_pure, 2), round(prime, 2), seuil, len(t),
         )
         st.download_button(
             "Télécharger le devis (PDF)",
@@ -406,3 +521,50 @@ with tab3:
             color=alt.Color("Série:N", title="", scale=palette, legend=alt.Legend(orient="top")),
             tooltip=["annee", "Série", alt.Tooltip("Résultat:Q", format=",.0f")]).properties(height=400))
     st.altair_chart(graphe, use_container_width=True)
+
+
+# CHOIX DE L'HISTORIQUE
+with tab4:
+    st.write(
+        f"**Pourquoi utiliser tout l'historique disponible ({t.index.min()}–{t.index.max()}, soit {len(t)} ans) ?** "
+        "Trop peu d'années rendent la prime instable (quelques années très pluvieuses la font exploser) ; "
+        "trop d'années mélangent des climats anciens et récents. En climatologie, on retient classiquement "
+        "**30 ans** (durée d'une « normale climatique » selon l'OMM) : notre historique dépasse ce minimum. "
+        "Ce choix est une **décision technique de l'assureur**, identique pour tous les clients : "
+        "le client ne le règle pas (sinon il choisirait la durée qui donne la prime la plus basse). "
+        "Trois vérifications sur les données de cette ville :"
+    )
+
+    st.markdown("**1. La prime se stabilise-t-elle quand on ajoute des années ?**")
+    conv = convergence(t)
+    base = alt.Chart(conv)
+    band = base.mark_area(opacity=0.18, color="#c41e78").encode(x=alt.X("n:Q", title="Nombre d'années d'historique"), y=alt.Y("bas:Q", title="Prime pure (€)", scale=alt.Scale(zero=False)), y2="haut:Q")
+    ligne = base.mark_line(strokeWidth=2.5, color="#c41e78").encode(x="n:Q", y="Prime pure:Q", tooltip=["n", alt.Tooltip("Prime pure:Q", format=",.0f")])
+    st.altair_chart((band + ligne).properties(height=320), use_container_width=True)
+    n_ref = min(10, int(conv["n"].max()))
+    c10 = conv[conv["n"] == n_ref].iloc[0]
+    cfin = conv.iloc[-1]
+    st.caption(
+        f"Bande = intervalle de confiance à 95 % de la moyenne. Incertitude relative : ± {(c10['haut'] - c10['Prime pure']) / c10['Prime pure']:.0%} "
+        f"avec {n_ref} ans, ± {(cfin['haut'] - cfin['Prime pure']) / cfin['Prime pure']:.0%} avec {int(cfin['n'])} ans."
+    )
+
+    st.markdown("**2. Y a-t-il une tendance (le climat change-t-il) ?**")
+    pente, tstat = tendance(t["S"])
+    st.metric("Évolution des sinistres annuels", f"{pente:+,.1f} €/an".replace(",", " ").replace(".", ","), help=f"Statistique t = {tstat:.2f}. Au-delà de ±2, la tendance est significative.")
+    if abs(tstat) < 2:
+        st.success("Pas de tendance significative : un historique long est justifié, car il réduit l'incertitude sans biaiser la prime.")
+    else:
+        st.warning("Tendance significative : un historique plus court et plus récent serait plus prudent.")
+
+    st.markdown("**3. Quelle longueur d'historique aurait le mieux prédit les sinistres réels ?**")
+    bt, annees_test = backtest_fenetres(t, [5, 10, 15, 20])
+    if bt is None:
+        st.info("Pas assez d'années pour ce test.")
+    else:
+        st.dataframe(bt.style.format({"Erreur absolue moyenne (€)": "{:,.0f}", "Biais moyen (€)": "{:+,.0f}", "Sinistres / primes": "{:.2f}"}), use_container_width=True)
+        st.caption(
+            f"Test sur les mêmes années ({annees_test[0]}–{annees_test[-1]}) pour toutes les longueurs. "
+            "Sinistres / primes proche de 1 = prime juste. Les écarts entre longueurs restent modestes : "
+            "un sinistre annuel isolé est très aléatoire, aucune fenêtre ne le prédit parfaitement."
+        )
