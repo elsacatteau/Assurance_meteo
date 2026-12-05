@@ -1,4 +1,5 @@
 import datetime
+from pathlib import Path
 import re
 import zlib
 import numpy as np
@@ -514,6 +515,16 @@ GUIDE = r"""
 # INTERFACE DE SAISIE
 with st.expander("Guide client et méthodologie actuarielle"):
     st.markdown(GUIDE)
+    chemin_guide_pdf = Path(__file__).resolve().parent / "Projet_météo_actuariat___Guide_d_utilisation.pdf"
+    if chemin_guide_pdf.exists():
+        st.download_button(
+            "Télécharger le guide utilisateur complet",
+            data=chemin_guide_pdf.read_bytes(),
+            file_name="Projet_météo_actuariat___Guide_d_utilisation.pdf",
+            mime="application/pdf",
+        )
+    else:
+        st.caption("Fichier PDF du guide utilisateur introuvable dans le dossier de l'application.")
 
 with st.container(border=True):
     st.subheader("Paramètres du client")
