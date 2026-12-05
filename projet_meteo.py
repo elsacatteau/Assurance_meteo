@@ -173,7 +173,7 @@ appliquer_style_web()
 st.markdown('<div class="section-bubble">Assurance Météo</div>', unsafe_allow_html=True)
 
 FENETRE_HISTORIQUE = 15  # fenêtre glissante de référence (compromis biais climatique / variance)
-CHARGEMENT_ASSUREUR = 10 #chargement de sécrité fixe de l'assureur (%)
+CHARGEMENT_ASSUREUR = 10 #chargement de sécurité fixe de l'assureur (%)
 MIN_HISTORIQUE = 5  # nombre minimal de périodes d'historique pour calculer une prime
 JOURS_PERIODE = 365  # durée de la garantie en jours
 DEBUT_HISTORIQUE = "1990-01-01"
@@ -460,8 +460,8 @@ def generer_devis_pdf(client, commerce, ville, date_souscr, ca, cf, pivot, charg
         0,
         4.5,
         l1(
-            f"- Prime payable en une fois à la date de souscription ({date_souscr:%d/%m/%Y}). "
-            f"- Tarif estimé sur les {n_annees} dernières périodes complètes de 365 jours de relevés pluviométriques à {ville} (source : Open-Meteo). "
+            f"- Prime payable en une fois à la date de souscription ({date_souscr:%d/%m/%Y}).\n"
+            f"- Tarif estimé sur les {n_annees} dernières périodes complètes de 365 jours de relevés pluviométriques à {ville} (source : Open-Meteo).\n"
             "- Devis valable 30 jours à compter de sa date d'édition."
         ),
         new_x="LMARGIN",
@@ -515,16 +515,17 @@ GUIDE = r"""
 # INTERFACE DE SAISIE
 with st.expander("Guide client et méthodologie actuarielle"):
     st.markdown(GUIDE)
-    chemin_guide_pdf = Path(__file__).resolve().parent / "Projet_météo_actuariat___Guide_d_utilisation.pdf"
-    if chemin_guide_pdf.exists():
+    dossier = Path(__file__).resolve().parent
+    # le fichier peut s'appeler avec ou sans accent (le nom sans accent évite les soucis de déploiement)
+    noms_guide = ["Projet_meteo_actuariat___Guide_d_utilisation.pdf", "Projet_météo_actuariat___Guide_d_utilisation.pdf"]
+    chemin_guide_pdf = next((dossier / n for n in noms_guide if (dossier / n).exists()), None)
+    if chemin_guide_pdf is not None:
         st.download_button(
             "Télécharger le guide utilisateur complet",
             data=chemin_guide_pdf.read_bytes(),
-            file_name="Projet_météo_actuariat___Guide_d_utilisation.pdf",
+            file_name=chemin_guide_pdf.name,
             mime="application/pdf",
         )
-    else:
-        st.caption("Fichier PDF du guide utilisateur introuvable dans le dossier de l'application.")
 
 with st.container(border=True):
     st.subheader("Paramètres du client")
@@ -564,7 +565,7 @@ if cf < 0 or ca_max <= cf:
     st.stop()
 
 try:
-    with st.spinner(f"Récupération des données météo en temps réel pour {lieu['label']}..."):
+    with st.spinner(f"Récupération des données météo pour {lieu['label']} (archive Open-Meteo, jusqu'à J-7)..."):
         df = charger_pluie(lieu["latitude"], lieu["longitude"])
 except (requests.RequestException, ValueError, KeyError):
     st.error("Les données météo sont momentanément indisponibles (service Open-Meteo). Réessayez dans quelques instants.")
@@ -762,8 +763,8 @@ with tab4:
         r"""**En clair : pourquoi 15 ans et pas 5 ans ou 30 ans ?**
 
 - **Sur 5 ans (trop court)** : il suffit de deux étés très pluvieux ou très secs pour faire bondir ou chuter le tarif d'une année sur l'autre.
-- **Sur 30 ans et plus (trop ancien)** : on mélange le climat actuel avec des relevés datant d'il y a trente ans, ce qui peut sous-estimer le risque d'aujourd'hui.
-- **Sur 15 ans (le bon équilibre)** : le tarif reste stable d'une année sur l'autre tout en reflétant la météo récente.
+- **Sur 30 ans et plus (plus ancien)** : on mélange le climat actuel avec des relevés bien plus anciens ; si le climat évolue, cela peut sous-estimer le risque d'aujourd'hui.
+- **Sur 15 ans (un compromis)** : le tarif reste assez stable d'une année sur l'autre tout en restant proche de la météo récente.
 
 *Formulation actuarielle (arbitrage Biais – Variance) :*
 $$\text{MSE}(\hat{P}) = \text{Biais}^2 + \text{Var}(\hat{P})$$
@@ -833,7 +834,24 @@ $$\text{MSE}(\hat{P}) = \text{Biais}^2 + \text{Var}(\hat{P})$$
         )
         st.caption(
             f"Comparaison réalisée sur les mêmes années ({annees_test[0]}–{annees_test[-1]}). "
-            "Sur 5 ans, le tarif varie trop fortement d'une année sur l'autre (écart-type élevé). "
-            "Sur 20 ans ou tout l'historique, l'écart moyen avec les pertes récentes (biais) se creuse davantage. "
-            "La durée de 15 ans offre le meilleur compromis entre justesse et stabilité du tarif."
+            "Biais relatif négatif = prime estimée en moyenne trop basse par rapport aux pertes réelles ; positif = trop haute. "
+            "Volatilité = variation d'une année sur l'autre de la prime estimée."
+        )
+        meilleur_rmse = bt["RMSE (€)"].idxmin()
+        plus_stable = bt["Écart-type prime (€)"].idxmin()
+        lignes_retenue = [nom for nom in bt.index if "retenue" in nom]
+        resume = f"**Pour cette ville :** l'erreur la plus faible est obtenue avec **{meilleur_rmse}** et la prime la plus stable avec **{plus_stable}**."
+        if lignes_retenue:
+            biais_ret = bt.loc[lignes_retenue[0], "Biais relatif"]
+            resume += f" La fenêtre retenue ({FENETRE_HISTORIQUE} ans) a un biais de {biais_ret:+.1%}"
+            if biais_ret < 0 and abs(biais_ret) <= CHARGEMENT_ASSUREUR / 100:
+                resume += f", compensé par le chargement de sécurité de {CHARGEMENT_ASSUREUR} %."
+            elif biais_ret < 0:
+                resume += f", supérieur au chargement de sécurité de {CHARGEMENT_ASSUREUR} % : la prime serait en moyenne trop basse."
+            else:
+                resume += "."
+        st.write(resume)
+        st.write(
+            f"Aucune durée n'est la meilleure sur tous les critères : {FENETRE_HISTORIQUE} ans est un compromis "
+            "entre justesse (biais, erreur) et stabilité du tarif."
         )
